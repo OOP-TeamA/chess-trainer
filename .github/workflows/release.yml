@@ -1,0 +1,148 @@
+name: Release Windows EXE
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: '릴리즈 태그 (예: v1.0.0)'
+        required: false
+        default: 'v1.0.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-exe:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '25'
+          cache: 'gradle'
+
+      - name: Run tests
+        run: .\gradlew.bat :app:test --no-daemon
+
+      - name: Build Fat JAR
+        run: .\gradlew.bat :app:jar --no-daemon
+
+      - name: Ensure WiX Toolset is available
+        shell: pwsh
+        run: |
+          if (-not (Get-Command wix.exe -ErrorAction SilentlyContinue) -and -not (Get-Command candle.exe -ErrorAction SilentlyContinue)) {
+            $wixCandidates = @(
+              $env:WIX,
+              "C:\Program Files (x86)\WiX Toolset v3.14",
+              "C:\Program Files (x86)\WiX Toolset v3.11",
+              "C:\Program Files\WiX Toolset v4"
+            ) | Where-Object { $_ -and (Test-Path $_) }
+
+            $added = $false
+            foreach ($dir in $wixCandidates) {
+              $bin = if (Test-Path (Join-Path $dir "bin")) { Join-Path $dir "bin" } else { $dir }
+              if ((Test-Path (Join-Path $bin "candle.exe")) -or (Test-Path (Join-Path $bin "wix.exe"))) {
+                $bin | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+                $added = $true
+                break
+              }
+            }
+            if (-not $added) {
+              choco install wixtoolset -y --no-progress
+              Get-ChildItem "C:\Program Files (x86)\WiX Toolset*\bin", "C:\Program Files\WiX Toolset*\bin" -ErrorAction SilentlyContinue |
+                Select-Object -First 1 |
+                ForEach-Object { $_.FullName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append }
+            }
+          }
+
+      - name: Package portable ZIP and Windows installer EXE
+        shell: pwsh
+        run: |
+          $rawTag = if ("${{ github.event_name }}" -eq "workflow_dispatch") {
+            "${{ inputs.tag_name }}"
+          } else {
+            "${{ github.ref_name }}"
+          }
+          if ([string]::IsNullOrWhiteSpace($rawTag)) { $rawTag = "v1.0.0" }
+
+          $cleanVer = ($rawTag -replace '^v', '') -replace '-.*$', ''
+          if ($cleanVer -notmatch '^\d+(\.\d+){0,2}$') {
+            $cleanVer = "1.0.0"
+          }
+          $parts = $cleanVer.Split('.')
+          if ([int]$parts[0] -lt 1) {
+            $cleanVer = if ($parts.Length -gt 1) {
+              "1." + ($parts[1..($parts.Length - 1)] -join '.')
+            } else {
+              "1.0.0"
+            }
+          }
+
+          Write-Host "Release tag: $rawTag / jpackage app-version: $cleanVer"
+
+          $inputDir = "build/jpackage-input"
+          $outDir = "build/release"
+          $appImageOut = "build/jpackage-image"
+          New-Item -ItemType Directory -Force $inputDir, $outDir, $appImageOut | Out-Null
+          Copy-Item "app/build/libs/chess-trainer.jar" -Destination "$inputDir/chess-trainer.jar" -Force
+
+          $jdepsOut = (& "$env:JAVA_HOME\bin\jdeps.exe" --ignore-missing-deps --multi-release 25 --print-module-deps "$inputDir/chess-trainer.jar")
+          $modules = if ($LASTEXITCODE -eq 0 -and $jdepsOut) {
+            (($jdepsOut | Out-String).Trim() -split "\r?\n" | Select-Object -Last 1).Trim()
+          } else {
+            ""
+          }
+          if ($modules -notmatch '^[a-zA-Z0-9.,_]+$') {
+            $modules = "java.base,java.desktop"
+          }
+          if ($modules -notmatch '\bjava\.logging\b') {
+            $modules = "$modules,java.logging"
+          }
+          Write-Host "Detected JDK modules: $modules"
+
+          $commonArgs = @(
+            "--name", "ChessMate",
+            "--app-version", $cleanVer,
+            "--vendor", "OOP Team A",
+            "--description", "ChessMate - Java Chess Learning Program",
+            "--input", $inputDir,
+            "--main-jar", "chess-trainer.jar",
+            "--main-class", "com.oopteama.chess.Main",
+            "--add-modules", $modules,
+            "--java-options", "-Dapple.awt.application.appearance=NSAppearanceNameDarkAqua",
+            "--java-options", "-Dapple.awt.application.name=ChessMate"
+          )
+
+          # 1. Portable EXE (app-image -> zip)
+          & "$env:JAVA_HOME\bin\jpackage.exe" --type app-image --dest $appImageOut @commonArgs
+          if ($LASTEXITCODE -ne 0) { throw "jpackage app-image failed" }
+          Compress-Archive -Path "$appImageOut/ChessMate" -DestinationPath "$outDir/ChessMate-$rawTag-windows-portable.zip" -Force
+
+          # 2. Windows Setup Installer (.exe)
+          & "$env:JAVA_HOME\bin\jpackage.exe" --type exe --dest $outDir --win-dir-chooser --win-menu --win-shortcut --win-per-user-install @commonArgs
+          if ($LASTEXITCODE -ne 0) { throw "jpackage exe installer failed" }
+
+          Copy-Item "$inputDir/chess-trainer.jar" -Destination "$outDir/ChessMate-$rawTag.jar" -Force
+          "RELEASE_TAG=$rawTag" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Get-ChildItem $outDir
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ChessMate-Windows-${{ env.RELEASE_TAG }}
+          path: build/release/*
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          generate_release_notes: true
+          files: build/release/*
